@@ -5,19 +5,22 @@
 #include <stdlib.h>
 #include <sys/time.h>
 
+
 typedef struct Node {
-    int fd;  // The connection file descriptor
-    struct timeval  arrival;
+    int fd;
+    struct timeval arrival;
     struct Node* prev;
     struct Node* next;
 } Node;
+
 
 typedef struct Queue {
     Node* head;
     Node* tail;
     int currSize;
-    int maxSize;  // capacity for overload checks
+    int maxSize;
 } Queue;
+
 
 Queue* createQueue(int maxCapacity);
 void destroyQueue(Queue* q);

@@ -1,8 +1,15 @@
 #include "queue.h"
 
+/*
+ * Allocate and initialize a new node.
+ * Returns NULL on malloc failure.
+ */
 static Node* createNode(int fd, struct timeval arrival)
 {
-    Node* node = (Node*) malloc(sizeof(Node));
+    Node* node = (Node*) malloc(sizeof(*node));
+    if (!node) {
+        return NULL; // allocation failed
+    }
     node->fd = fd;
     node->arrival = arrival;
     node->prev = NULL;
@@ -10,9 +17,16 @@ static Node* createNode(int fd, struct timeval arrival)
     return node;
 }
 
+/*
+ * Create a new Queue with given maxCapacity.
+ * Returns NULL if allocation fails.
+ */
 Queue* createQueue(int maxCapacity)
 {
-    Queue* queue = (Queue*) malloc(sizeof(Queue));
+    Queue* queue = (Queue*) malloc(sizeof(*queue));
+    if (!queue) {
+        return NULL; // allocation failed
+    }
     queue->head = NULL;
     queue->tail = NULL;
     queue->currSize = 0;
@@ -20,9 +34,14 @@ Queue* createQueue(int maxCapacity)
     return queue;
 }
 
+/*
+ * Free all nodes in the queue, then free the queue itself.
+ */
 void destroyQueue(Queue* q)
 {
-    if (!q) return;
+    if (!q) {
+        return;
+    }
     Node* curr = q->head;
     while (curr) {
         Node* temp = curr->next;
@@ -32,24 +51,33 @@ void destroyQueue(Queue* q)
     free(q);
 }
 
+/*
+ * Add a new request (fd, arrival) to the tail of the queue
+ * if not full. Otherwise, do nothing.
+ */
 void enqueue(Queue* q, int fd, struct timeval arrival)
 {
-    if (!q) return;
-
+    if (!q) {
+        return;
+    }
     if (q->currSize >= q->maxSize) {
+        // queue is full; do nothing (or handle error differently)
         return;
     }
 
     Node* newNode = createNode(fd, arrival);
     if (!newNode) {
-        // Could not allocate node, just return
+        // could not allocate node, just return (or handle error)
         return;
     }
 
+    // If queue is empty
     if (q->currSize == 0) {
         q->head = newNode;
         q->tail = newNode;
-    } else {
+    }
+    else {
+        // Link at the tail
         newNode->prev = q->tail;
         q->tail->next = newNode;
         q->tail = newNode;
@@ -58,42 +86,49 @@ void enqueue(Queue* q, int fd, struct timeval arrival)
     q->currSize++;
 }
 
+/*
+ * Remove from the head of the queue and return the fd.
+ * If outArrival is not NULL, store the removed node's arrival time there.
+ * Returns -1 if the queue is empty or invalid.
+ */
 int dequeue(Queue* q, struct timeval* outArrival)
 {
     if (!q || q->currSize == 0) {
         return -1;
     }
 
-    // Remove from head side
     Node* front = q->head;
     int fd = front->fd;
+
     if (outArrival) {
         *outArrival = front->arrival;
     }
 
-    // If only 1 node
+    // If only 1 node, head == tail
     if (q->head == q->tail) {
         q->head = NULL;
         q->tail = NULL;
-    }
-    else {
+    } else {
         q->head = front->next;
         q->head->prev = NULL;
     }
 
     free(front);
     q->currSize--;
-
     return fd;
 }
 
+/*
+ * Remove from the tail of the queue and return the fd.
+ * If outArrival is not NULL, store the removed node's arrival time there.
+ * Returns -1 if the queue is empty or invalid.
+ */
 int popTail(Queue* q, struct timeval* outArrival)
 {
     if (!q || q->currSize == 0) {
-        return -1; // or EMPTYQUEUE
+        return -1;
     }
 
-    // Remove from tail side
     Node* last = q->tail;
     int fd = last->fd;
 
@@ -101,12 +136,11 @@ int popTail(Queue* q, struct timeval* outArrival)
         *outArrival = last->arrival;
     }
 
-    // If only 1 node
+    // If only 1 node, head == tail
     if (q->head == q->tail) {
         q->head = NULL;
         q->tail = NULL;
-    }
-    else {
+    } else {
         q->tail = last->prev;
         q->tail->next = NULL;
     }
@@ -116,31 +150,56 @@ int popTail(Queue* q, struct timeval* outArrival)
     return fd;
 }
 
+/*
+ * Returns 1 if queue is full, 0 otherwise.
+ * (Your server logic may handle block or drop.)
+ */
 int isFull(Queue* q)
 {
-    if (!q) return 0;
+    if (!q) {
+        return 0;
+    }
     return (q->currSize >= q->maxSize);
 }
 
+/*
+ * Returns 1 if queue is empty, 0 otherwise.
+ */
 int isEmpty(Queue* q)
 {
-    if (!q) return 1;
+    if (!q) {
+        return 1;
+    }
     return (q->currSize == 0);
 }
 
+/*
+ * Returns current size of the queue.
+ */
 int getSize(Queue* q)
 {
-    if (!q) return -1;
+    if (!q) {
+        return -1;
+    }
     return q->currSize;
 }
 
+/*
+ * Optionally expand capacity by 1.
+ * Not typically required, but included for completeness.
+ */
 void expandQueue(Queue* q)
 {
-    if (!q) return;
-    q->maxSize += 1;
+    if (!q) {
+        return;
+    }
+    q->maxSize++;
 }
 
-// Removes the node at index (0-based), returns the fd or -1 if invalid
+/*
+ * Remove the node at position idx (0-based).
+ * Returns the fd, or -1 if idx is invalid or queue is empty.
+ */
 int removeByIndex(Queue* q, int idx)
 {
     if (!q || idx < 0 || idx >= q->currSize) {
@@ -163,9 +222,9 @@ int removeByIndex(Queue* q, int idx)
     for (int i = 0; i < idx; i++) {
         curr = curr->next;
     }
+    // Now curr is the node to remove
     int fd = curr->fd;
 
-    // Link out
     Node* before = curr->prev;
     Node* after = curr->next;
     before->next = after;
@@ -176,13 +235,17 @@ int removeByIndex(Queue* q, int idx)
     return fd;
 }
 
-// Removes the node that has fd == <fd>, returns that fd or -1 if not found
+/*
+ * Remove the node that has fd == <fd>.
+ * Returns that fd on success or -1 if not found/queue empty.
+ */
 int removeByFd(Queue* q, int fd)
 {
     if (!q || q->currSize == 0) {
         return -1;
     }
-    // Check if head
+
+    // Check head
     if (q->head->fd == fd) {
         struct timeval dummy;
         dequeue(q, &dummy);
