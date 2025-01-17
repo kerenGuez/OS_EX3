@@ -93,47 +93,96 @@ void initializeServer(int threads_num, int q_size, char *schedalg,
 // Worker thread function
 void *workerThread(void *arg)
 {
-    long my_id = *(long*)arg; // Get worker thread ID
-    free(arg); // Free the memory allocated for the thread ID
-    threads_stats t_stats = malloc(sizeof(struct Threads_stats)); // Allocate memory for thread statistics
+    long my_id = *(long*)arg; 
+    free(arg);
+    // allocate stats
+    threads_stats t_stats = malloc(sizeof(struct Threads_stats));
     if (!t_stats) {
         fprintf(stderr, "Failed to allocate memory for worker thread_stats\n");
         pthread_exit(NULL);
     }
-    t_stats->id = (int)my_id; // Set the worker's unique ID
-    t_stats->stat_req = 0; // Initialize static request count
-    t_stats->dynm_req = 0; // Initialize dynamic request count
-    t_stats->total_req= 0; // Initialize total request count
+    t_stats->id = (int)my_id;
+    t_stats->stat_req = 0;
+    t_stats->dynm_req = 0;
+    t_stats->total_req= 0;
 
-    while (1) { // Infinite loop to keep the worker thread running
-        pthread_mutex_lock(&lock); // Lock the mutex to access shared resources
-        // Wait while no GET requests are available, or if the VIP thread is handling requests
+    while (1) {
+        // 1) Lock + wait for a normal request if no VIP is working
+        pthread_mutex_lock(&lock);
         while (isEmpty(waiting_queue) || !isEmpty(vip_queue) || handling_vip) {
-            pthread_cond_wait(&cond_worker, &lock); // Wait for a signal to proceed
+            pthread_cond_wait(&cond_worker, &lock);
         }
+
+        // 2) Dequeue request A from waiting queue, enqueue to "handling"
         struct timeval arrival_time = {0, 0};
-        int connfd = dequeue(waiting_queue, &arrival_time); // Get a request from the waiting queue
-        enqueue(handling_queue, connfd, arrival_time); // Add the request to the handling queue
-        pthread_mutex_unlock(&lock); // Unlock the mutex after modifying the queues
-        printf("Worker Thread %ld processing request\n", my_id); // Log the worker's processing
+        int connfd = dequeue(waiting_queue, &arrival_time);
+        enqueue(handling_queue, connfd, arrival_time);
+
+        pthread_mutex_unlock(&lock);
+
+        // 3) Now we handle the request outside the lock
+        printf("Worker Thread %ld processing request\n", my_id);
         fflush(stdout);
 
-        // Handle request and measure processing time
         struct timeval start_handle, dispatch_time;
-        gettimeofday(&start_handle, NULL); // Get the current time
-        timersub(&start_handle, &arrival_time, &dispatch_time); // Calculate the dispatch time
+        gettimeofday(&start_handle, NULL);
+        timersub(&start_handle, &arrival_time, &dispatch_time);
 
-        t_stats->total_req++; // Increment total request count
-        requestHandle(connfd, arrival_time, dispatch_time, t_stats); // Handle the request
-        Close(connfd); // Close the connection after handling
+        t_stats->total_req++;
+        // ---- HERE: requestHandle now returns "1" if it was .skip
+        int isSkip = requestHandle(connfd, arrival_time, dispatch_time, t_stats);
 
-        // Lock the mutex again to update the queues
+        // Close A's connection
+        Close(connfd);
+
+        // 4) Re-lock, remove the fd from handling queue
         pthread_mutex_lock(&lock);
-        removeByFd(handling_queue, connfd); // Remove the connection from the handling queue
-        pthread_cond_signal(&cond_new_request); // Signal that the request has been handled
+        removeByFd(handling_queue, connfd);
+        // Wake up main thread or other workers
+        pthread_cond_signal(&cond_new_request);
         pthread_mutex_unlock(&lock);
+
+        // ////// SKIP LOGIC //////
+        // If A had suffix ".skip", we must do steps: popTail -> handle B
+        if (isSkip) {
+            // Step 2) Pop the last request in waiting queue
+            pthread_mutex_lock(&lock);
+            struct timeval skipArr = {0,0};
+            int skipFd = popTail(waiting_queue, &skipArr); 
+            if (skipFd != -1) {
+                // keep B “in the system” so totalRequestsInSystem counts it
+                enqueue(handling_queue, skipFd, skipArr);
+            }
+            pthread_mutex_unlock(&lock);
+
+            // Step 3) We already “handled A” above
+            // Step 4) Now we handle B, if skipFd != -1
+            if (skipFd != -1) {
+                printf("Worker Thread %ld processing *skipped* request\n", my_id);
+                fflush(stdout);
+
+                struct timeval start_handle2, dispatch_time2;
+                gettimeofday(&start_handle2, NULL);
+                timersub(&start_handle2, &skipArr, &dispatch_time2);
+
+                t_stats->total_req++;
+                requestHandle(skipFd, skipArr, dispatch_time2, t_stats);
+                Close(skipFd);
+
+                // remove skipFd from handling_queue
+                pthread_mutex_lock(&lock);
+                removeByFd(handling_queue, skipFd);
+                // Step 5) “Block for VIP if needed” is effectively 
+                //         built into our normal logic. However, we 
+                //         do signal that capacity is freed:
+                pthread_cond_signal(&cond_new_request);
+                pthread_mutex_unlock(&lock);
+            }
+        }
+        // ////// END SKIP LOGIC //////
     }
-    free(t_stats); // Free memory allocated for thread stats
+
+    free(t_stats);
     return NULL;
 }
 

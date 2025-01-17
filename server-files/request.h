@@ -10,8 +10,11 @@ typedef struct Threads_stats{
 } * threads_stats;
 
 // handle a request
-void requestHandle(int fd, struct timeval arrival, struct timeval dispatch, threads_stats t_stats);
-
+// Changed requestHandle() to return int
+int requestHandle(int fd, struct timeval arrival, 
+                  struct timeval dispatch, 
+                  threads_stats t_stats);
+				  
 //  Returns True/False if realtime event
 int getRequestMetaData(int fd);
 

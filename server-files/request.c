@@ -205,44 +205,101 @@ int getRequestMetaData(int fd /*, int* est* for future use ignore this*/)
 
 
 // handle a request
-void requestHandle(int fd, struct timeval arrival, struct timeval dispatch, threads_stats t_stats)
+// Returns 1 if suffix is ".skip", otherwise 0.
+static int hasSkipSuffix(char *filename)
 {
-	int is_static;
-	struct stat sbuf;
-	char buf[MAXLINE], method[MAXLINE], uri[MAXLINE], version[MAXLINE];
-	char filename[MAXLINE], cgiargs[MAXLINE];
-	rio_t rio;
+    size_t len = strlen(filename);
+    if (len < 5) {
+        return 0;
+    }
+    // check if the last 5 characters are ".skip"
+    if (strcmp(filename + (len - 5), ".skip") == 0) {
+        return 1;
+    }
+    return 0;
+}
 
-	Rio_readinitb(&rio, fd);
-	Rio_readlineb(&rio, buf, MAXLINE);
-	sscanf(buf, "%s %s %s", method, uri, version);
+/* ---------------------------------------------------------------------
+   requestHandle() 
+   Now returns an integer:
+      1  --> request was ".skip"
+      0  --> request was not skip
+   ---------------------------------------------------------------------*/
+int requestHandle(int fd, struct timeval arrival, struct timeval dispatch, threads_stats t_stats)
+{
+    int is_static;
+    struct stat sbuf;
+    char buf[MAXLINE], method[MAXLINE], uri[MAXLINE], version[MAXLINE];
+    char filename[MAXLINE], cgiargs[MAXLINE];
+    rio_t rio;
 
-	if (strcasecmp(method, "GET") && strcasecmp(method, "REAL")) {
-		requestError(fd, method, "501", "Not Implemented", "OS-HW3 Server does not implement this method", arrival, dispatch, t_stats);
-		return;
-	}
+    // Initialize the skip-flag:
+    int skipRequest = 0;
 
-	requestReadhdrs(&rio);
+    // 1) Read the first line of the request
+    Rio_readinitb(&rio, fd);
+    if (Rio_readlineb(&rio, buf, MAXLINE) <= 0) {
+        // if read fails or no data
+        return 0; 
+    }
+    sscanf(buf, "%s %s %s", method, uri, version);
 
-	is_static = requestParseURI(uri, filename, cgiargs);
-	if (stat(filename, &sbuf) < 0) {
-		requestError(fd, filename, "404", "Not found", "OS-HW3 Server could not find this file", arrival, dispatch, t_stats);
-		return;
-	}
+    // 2) Check if we only accept GET or REAL
+    if (strcasecmp(method, "GET") && strcasecmp(method, "REAL")) {
+        requestError(fd, method, "501", "Not Implemented",
+                     "OS-HW3 Server does not implement this method", 
+                     arrival, dispatch, t_stats);
+        return 0; 
+    }
 
-	if (is_static) {
-		if (!(S_ISREG(sbuf.st_mode)) || !(S_IRUSR & sbuf.st_mode)) {
-			requestError(fd, filename, "403", "Forbidden", "OS-HW3 Server could not read this file", arrival, dispatch, t_stats);
-			return;
-		}
-		(t_stats->stat_req)++;
-		requestServeStatic(fd, filename, sbuf.st_size, arrival, dispatch, t_stats);
-	} else {
-		if (!(S_ISREG(sbuf.st_mode)) || !(S_IXUSR & sbuf.st_mode)) {
-			requestError(fd, filename, "403", "Forbidden", "OS-HW3 Server could not run this CGI program", arrival, dispatch, t_stats);
-			return;
-		}
-		(t_stats->dynm_req)++;
-		requestServeDynamic(fd, filename, cgiargs, arrival, dispatch, t_stats);
-	}
+    // 3) Read request headers
+    requestReadhdrs(&rio);
+
+    // 4) Parse URI
+    is_static = requestParseURI(uri, filename, cgiargs);
+    // Now 'filename' might look like "./public/something.skip" 
+    // or "./public/something"
+
+    // 4a) Check if suffix == ".skip"; if yes, we remove suffix
+    if (hasSkipSuffix(filename)) {
+        skipRequest = 1;
+        // remove the last 5 chars (".skip") from filename
+        filename[strlen(filename) - 5] = '\0';
+    }
+
+    // 5) stat the file 
+    if (stat(filename, &sbuf) < 0) {
+        requestError(fd, filename, "404", "Not found",
+                     "OS-HW3 Server could not find this file",
+                     arrival, dispatch, t_stats);
+        return skipRequest; 
+    }
+
+    // 6) If static, serve static
+    if (is_static) {
+        if (!(S_ISREG(sbuf.st_mode)) || !(S_IRUSR & sbuf.st_mode)) {
+            requestError(fd, filename, "403", "Forbidden",
+                         "OS-HW3 Server could not read this file",
+                         arrival, dispatch, t_stats);
+            return skipRequest; 
+        }
+        t_stats->stat_req++;
+        requestServeStatic(fd, filename, sbuf.st_size,
+                           arrival, dispatch, t_stats);
+    } 
+    // 7) If dynamic, serve dynamic
+    else {
+        if (!(S_ISREG(sbuf.st_mode)) || !(S_IXUSR & sbuf.st_mode)) {
+            requestError(fd, filename, "403", "Forbidden",
+                         "OS-HW3 Server could not run this CGI program",
+                         arrival, dispatch, t_stats);
+            return skipRequest; 
+        }
+        t_stats->dynm_req++;
+        requestServeDynamic(fd, filename, cgiargs, 
+                            arrival, dispatch, t_stats);
+    }
+
+    // 8) Return 1 if ".skip," else 0
+    return skipRequest;
 }
