@@ -62,7 +62,7 @@ void initializeServer(int threads_num, int q_size, char *schedalg,
         strcmp(schedalg, "bf") != 0 &&
         strcmp(schedalg, "random") != 0)
     {
-        fprintf(stderr, "Invalid scheduling algorithm: %s\n", schedalg);
+//        fprintf(stderr, "Invalid scheduling algorithm: %s\n", schedalg);
         exit(1);
     }
 
@@ -98,7 +98,7 @@ void *workerThread(void *arg)
     // allocate stats
     threads_stats t_stats = malloc(sizeof(struct Threads_stats));
     if (!t_stats) {
-        fprintf(stderr, "Failed to allocate memory for worker thread_stats\n");
+//        fprintf(stderr, "Failed to allocate memory for worker thread_stats\n");
         pthread_exit(NULL);
     }
     t_stats->id = (int)my_id;
@@ -121,7 +121,7 @@ void *workerThread(void *arg)
         pthread_mutex_unlock(&lock);
 
         // 3) Now we handle the request outside the lock
-        printf("Worker Thread %ld processing request\n", my_id);
+//        printf("Worker Thread %ld processing request\n", my_id);
         fflush(stdout);
 
         struct timeval start_handle, dispatch_time;
@@ -193,7 +193,7 @@ void *vipThread(void *arg)
     free(arg); // Free the memory allocated for the thread ID
     threads_stats t_stats = malloc(sizeof(struct Threads_stats)); // Allocate memory for thread statistics
     if (!t_stats) {
-        fprintf(stderr, "Failed to allocate memory for VIP thread_stats\n");
+//        fprintf(stderr, "Failed to allocate memory for VIP thread_stats\n");
         pthread_exit(NULL);
     }
     t_stats->id = (int)my_id;  // Set the VIP thread's unique ID
@@ -213,7 +213,7 @@ void *vipThread(void *arg)
         struct timeval arrival_time = {0, 0};
         int connfd = dequeue(vip_queue, &arrival_time); // Get a VIP request from the queue
         pthread_mutex_unlock(&lock); // Unlock the mutex after modifying the queues
-        printf("VIP Thread (ID=%ld) processing request\n", my_id); // Log the VIP thread's processing
+//        printf("VIP Thread (ID=%ld) processing request\n", my_id); // Log the VIP thread's processing
         fflush(stdout);
 
         // Handle the VIP request and measure processing time
@@ -291,7 +291,7 @@ int main(int argc, char *argv[])
     // 2) Create threads & initialize server
     pthread_t *worker_threads = malloc(sizeof(pthread_t) * threads_num); // Allocate memory for worker threads
     if (!worker_threads) {
-        fprintf(stderr, "Failed to allocate memory for worker threads\n");
+//        fprintf(stderr, "Failed to allocate memory for worker threads\n");
         exit(1);
     }
     pthread_t vip_thr; // Declare the VIP thread
@@ -300,7 +300,7 @@ int main(int argc, char *argv[])
     // 3) Open listening socket
     listenfd = Open_listenfd(port); // Open a listening socket on the specified port
     if (listenfd < 0) {
-        fprintf(stderr, "Failed to open listening socket on port %d\n", port);
+//        fprintf(stderr, "Failed to open listening socket on port %d\n", port);
         exit(1);
     }
 
@@ -309,7 +309,7 @@ int main(int argc, char *argv[])
         clientlen = sizeof(clientaddr);
         connfd = Accept(listenfd, (SA *)&clientaddr, (socklen_t *)&clientlen); // Accept a new connection
         if (connfd < 0) {
-            fprintf(stderr, "Failed to accept connection\n");
+//            fprintf(stderr, "Failed to accept connection\n");
             continue;
         }
         // Mark arrival time
