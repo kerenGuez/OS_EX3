@@ -309,7 +309,6 @@ int main(int argc, char *argv[])
         clientlen = sizeof(clientaddr);
         connfd = Accept(listenfd, (SA *)&clientaddr, (socklen_t *)&clientlen); // Accept a new connection
         if (connfd < 0) {
-//            fprintf(stderr, "Failed to accept connection\n");
             continue;
         }
         // Mark arrival time
@@ -321,9 +320,6 @@ int main(int argc, char *argv[])
         // ------------------
         //  Overload handling
         // -------------------
-        // while (totalRequestsInSystem() >= queue_size) {
-        //     pthread_cond_wait(&cond_new_request, &lock); // Wait until there's space for a new request
-        // }
 
         if (totalRequestsInSystem() >= queue_size) {
             // if the server is full of VIP requests, blocking should be applied
@@ -333,6 +329,14 @@ int main(int argc, char *argv[])
                 // BLOCK if only VIP requests are filling up the server
                 //
                 while (totalRequestsInSystem() >= queue_size) {
+                    pthread_cond_wait(&cond_new_request, &lock);
+                }
+            }
+            else if(getSize(waiting_queue) == 0) {
+                //
+                // BLOCK if waiting queue is empty
+                //
+                 while (totalRequestsInSystem() >= queue_size) {
                     pthread_cond_wait(&cond_new_request, &lock);
                 }
             }
@@ -350,14 +354,37 @@ int main(int argc, char *argv[])
 
                 } 
                 else if (strcmp(schedalg, "dt") == 0) {
-                    // -------------------------
-                    // 2) drop_tail
-                    // -------------------------
-                    // Immediately drop the new request and continue.
-                    Close(connfd);
-                    pthread_mutex_unlock(&lock);
-                    continue;  // Skip enqueue
+                    if(getSize(vip_queue) == queue_size || getSize(waiting_queue) == 0) {
+                          while (totalRequestsInSystem() >= queue_size) {
+                            pthread_cond_wait(&cond_new_request, &lock);
+                        }
+                    }
+    
+                    int isVip = getRequestMetaData(connfd); // returns 1 if "REAL", else 0
 
+                    if (!isVip) {
+                        // (1) If new request is regular ⇒ drop *this* new request
+                        Close(connfd);
+                        pthread_mutex_unlock(&lock);
+                        continue; 
+                    } 
+                    else {
+                        // (2) If new request is VIP ⇒ drop a tail from the regular waiting queue
+                        if (!isEmpty(waiting_queue)) {
+                            struct timeval dummy_time;
+                            int old_fd = popTail(waiting_queue, &dummy_time);
+                            if (old_fd != -1) {
+                                Close(old_fd);  
+                            }
+                        }
+                        // Then enqueue the new VIP request
+                        enqueue(vip_queue, connfd, arrival_time);
+                        if (getSize(vip_queue) == 1) {
+                            pthread_cond_signal(&cond_vip);  
+                        }
+                        pthread_mutex_unlock(&lock);
+                        continue; 
+                    }
                 }
                 else if (strcmp(schedalg, "dh") == 0) {
                     // -------------------------
@@ -365,12 +392,16 @@ int main(int argc, char *argv[])
                     // -------------------------
                     // Drop the oldest (waiting) request.
                     // If waiting_queue is empty, we just accept the new one
+                    if(getSize(vip_queue) == queue_size || getSize(waiting_queue) == 0) {
+                          while (totalRequestsInSystem() >= queue_size) {
+                            pthread_cond_wait(&cond_new_request, &lock);
+                        }
+                    }
                     if (!isEmpty(waiting_queue)) {
                         struct timeval dummy_time;
                         int old_fd = dequeue(waiting_queue, &dummy_time);
                         Close(old_fd);
                     }
-
                 }
                 else if (strcmp(schedalg, "random") == 0) {
                     // -------------------------
