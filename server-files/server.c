@@ -258,7 +258,7 @@ void dropRandomHalf(Queue *waiting_queue)
     }
 
     // Decide how many requests to remove:
-    int toRemove = n / 2;  // integer division
+    int toRemove = (n + 1) / 2;  // integer division
     int count = 0;
 
     // In a loop, remove exactly 'toRemove' requests, if possible.
@@ -332,14 +332,6 @@ int main(int argc, char *argv[])
                     pthread_cond_wait(&cond_new_request, &lock);
                 }
             }
-            else if(getSize(waiting_queue) == 0) {
-                //
-                // BLOCK if waiting queue is empty
-                //
-                 while (totalRequestsInSystem() >= queue_size) {
-                    pthread_cond_wait(&cond_new_request, &lock);
-                }
-            }
             else {
                 //
                 // Otherwise, apply the policy specified in schedalg
@@ -354,11 +346,11 @@ int main(int argc, char *argv[])
 
                 } 
                 else if (strcmp(schedalg, "dt") == 0) {
-                    if(getSize(vip_queue) == queue_size || getSize(waiting_queue) == 0) {
-                          while (totalRequestsInSystem() >= queue_size) {
-                            pthread_cond_wait(&cond_new_request, &lock);
-                        }
-                    }
+                    // if(getSize(vip_queue) == queue_size || getSize(waiting_queue) == 0) {
+                    //       while (totalRequestsInSystem() >= queue_size) {
+                    //         pthread_cond_wait(&cond_new_request, &lock);
+                    //     }
+                    // }
     
                     int isVip = getRequestMetaData(connfd); // returns 1 if "REAL", else 0
 
@@ -392,11 +384,11 @@ int main(int argc, char *argv[])
                     // -------------------------
                     // Drop the oldest (waiting) request.
                     // If waiting_queue is empty, we just accept the new one
-                    if(getSize(vip_queue) == queue_size || getSize(waiting_queue) == 0) {
-                          while (totalRequestsInSystem() >= queue_size) {
-                            pthread_cond_wait(&cond_new_request, &lock);
-                        }
-                    }
+                    // if(getSize(vip_queue) == queue_size || getSize(waiting_queue) == 0) {
+                    //       while (totalRequestsInSystem() >= queue_size) {
+                    //         pthread_cond_wait(&cond_new_request, &lock);
+                    //     }
+                    // }
                     if (!isEmpty(waiting_queue)) {
                         struct timeval dummy_time;
                         int old_fd = dequeue(waiting_queue, &dummy_time);
@@ -426,12 +418,12 @@ int main(int argc, char *argv[])
                     pthread_mutex_unlock(&lock);
                     continue;  
                 }
-                else {
-                    // Unknown scheduling policy: just block or handle error
-                    while (totalRequestsInSystem() >= queue_size) {
-                        pthread_cond_wait(&cond_new_request, &lock);
-                    }
-                }
+                // else {
+                //     // Unknown scheduling policy: just block or handle error
+                //     while (totalRequestsInSystem() >= queue_size) {
+                //         pthread_cond_wait(&cond_new_request, &lock);
+                //     }
+                // }
             }
         }
 
@@ -442,9 +434,18 @@ int main(int argc, char *argv[])
         // ---------------------------------------------------
         if (totalRequestsInSystem() >= queue_size) {
             // If still full, drop the new one
-            Close(connfd);
-            pthread_mutex_unlock(&lock);
-            continue;
+            int isVip = getRequestMetaData(connfd); 
+            if (isVip) {
+                // block
+                while (totalRequestsInSystem() >= queue_size) {
+                    pthread_cond_wait(&cond_new_request, &lock);
+                }
+            }
+            else {
+                Close(connfd);
+                pthread_mutex_unlock(&lock);
+                continue;
+            }
         }
 
         // ---------------------------------------------------
@@ -460,8 +461,8 @@ int main(int argc, char *argv[])
             // Normal request
             enqueue(waiting_queue, connfd, arrival_time);
             // If VIP is not busy, signal a worker
-            if (isEmpty(vip_queue) && !handling_vip) {
-                pthread_cond_signal(&cond_worker);
+            if (isEmpty(vip_queue) && handling_vip == 0) {
+                pthread_cond_broadcast(&cond_worker);
             }
         }
 
