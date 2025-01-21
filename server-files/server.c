@@ -347,12 +347,6 @@ int main(int argc, char *argv[])
 
                 } 
                 else if (strcmp(schedalg, "dt") == 0) {
-                    // if(getSize(vip_queue) == queue_size || getSize(waiting_queue) == 0) {
-                    //       while (totalRequestsInSystem() >= queue_size) {
-                    //         pthread_cond_wait(&cond_new_request, &lock);
-                    //     }
-                    // }
-    
                     int isVip = getRequestMetaData(connfd); // returns 1 if "REAL", else 0
 
                     if (!isVip) {
@@ -411,20 +405,17 @@ int main(int argc, char *argv[])
                     // According to instructions: block until 
                     //  (the queue is empty) AND (no threads are handling a request)
                     // Then drop the new request anyway.
+                    int isVip = getRequestMetaData(connfd);
                     while (!isEmpty(waiting_queue) || !isEmpty(handling_queue) || !isEmpty(vip_queue)) {
                         pthread_cond_wait(&cond_new_request, &lock);
                     }
                     // Now everything is empty - drop new request
-                    Close(connfd);
+                    if (!isVip) {
+                        Close(connfd);
+                    }
                     pthread_mutex_unlock(&lock);
                     continue;  
                 }
-                // else {
-                //     // Unknown scheduling policy: just block or handle error
-                //     while (totalRequestsInSystem() >= queue_size) {
-                //         pthread_cond_wait(&cond_new_request, &lock);
-                //     }
-                // }
             }
         }
 
