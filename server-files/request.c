@@ -206,17 +206,18 @@ int getRequestMetaData(int fd /*, int* est* for future use ignore this*/)
 
 // handle a request
 // Returns 1 if suffix is ".skip", otherwise 0.
-static int hasSkipSuffix(char *filename)
+static char* hasSkipSuffix(char *uri)
 {
-    size_t len = strlen(filename);
+    size_t len = strlen(uri);
     if (len < 5) {
-        return 0;
+        return NULL;
     }
-    // check if the last 5 characters are ".skip"
-    if (strcmp(filename + (len - 5), ".skip") == 0) {
-        return 1;
+
+    // Check if the URI contains ".skip" at the end
+    if (strcmp(uri + (len - 5), ".skip") == 0) {
+        return uri + (len - 5); // Return the position of ".skip"
     }
-    return 0;
+    return NULL; // Not found
 }
 
 /* ---------------------------------------------------------------------
@@ -240,9 +241,16 @@ int requestHandle(int fd, struct timeval arrival, struct timeval dispatch, threa
     Rio_readinitb(&rio, fd);
     if (Rio_readlineb(&rio, buf, MAXLINE) <= 0) {
         // if read fails or no data
-        return 0; 
+        return 0;
     }
     sscanf(buf, "%s %s %s", method, uri, version);
+
+    // Check if suffix == ".skip"; if yes, we remove suffix
+    char *skip_pos = hasSkipSuffix(uri);
+    if (skip_pos != NULL) {
+        *skip_pos = '\0';
+        skipRequest = 1;
+    }
 
     // 2) Check if we only accept GET or REAL
     if (strcasecmp(method, "GET") && strcasecmp(method, "REAL")) {
@@ -257,15 +265,6 @@ int requestHandle(int fd, struct timeval arrival, struct timeval dispatch, threa
 
     // 4) Parse URI
     is_static = requestParseURI(uri, filename, cgiargs);
-    // Now 'filename' might look like "./public/something.skip" 
-    // or "./public/something"
-
-    // 4a) Check if suffix == ".skip"; if yes, we remove suffix
-    if (hasSkipSuffix(filename)) {
-        skipRequest = 1;
-        // remove the last 5 chars (".skip") from filename
-        filename[strlen(filename) - 5] = '\0';
-    }
 
     // 5) stat the file 
     if (stat(filename, &sbuf) < 0) {

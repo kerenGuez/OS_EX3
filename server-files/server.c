@@ -121,7 +121,6 @@ void *workerThread(void *arg)
         pthread_mutex_unlock(&lock);
 
         // 3) Now we handle the request outside the lock
-//        printf("Worker Thread %ld processing request\n", my_id);
         fflush(stdout);
 
         struct timeval start_handle, dispatch_time;
@@ -131,7 +130,6 @@ void *workerThread(void *arg)
         t_stats->total_req++;
         // ---- HERE: requestHandle now returns "1" if it was .skip
         int isSkip = requestHandle(connfd, arrival_time, dispatch_time, t_stats);
-
         // Close A's connection
         Close(connfd);
 
@@ -158,9 +156,6 @@ void *workerThread(void *arg)
             // Step 3) We already “handled A” above
             // Step 4) Now we handle B, if skipFd != -1
             if (skipFd != -1) {
-                printf("Worker Thread %ld processing *skipped* request\n", my_id);
-                fflush(stdout);
-
                 struct timeval start_handle2, dispatch_time2;
                 gettimeofday(&start_handle2, NULL);
                 timersub(&start_handle2, &skipArr, &dispatch_time2);
