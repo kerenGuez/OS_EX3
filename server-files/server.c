@@ -1,474 +1,484 @@
+/****************************************************************************/
+/* server.c: Multi-threaded Web Server with VIP queue & Overload Policies   */
+/****************************************************************************/
 #include "segel.h"
 #include "queue.h"
 #include "request.h"
 
-// Function declarations
-void initializeServer(int threads_num, int queue_size, char *schedalg,
-                      pthread_t *worker_threads, pthread_t *vip_thread);
-void *workerThread(void *arg);
-void *vipThread(void *arg);
-void getargs(int *port, int *threads_num, int *queue_size,
-             char *schedalg, int argc, char *argv[]);
-int totalRequestsInSystem();
+// ------------------------------------------------------------------
+// Globals
+// ------------------------------------------------------------------
+static int g_numWorkers;     // number of normal worker threads
+static int g_queueSize;      // maximum normal capacity (waiting+handling)
+static char g_schedAlg[16];  // "block", "dt", "dh", "bf", "random"
 
-// Declare global variables
-Queue *handling_queue, *waiting_queue, *vip_queue;
+// We keep 3 queues:
+//   1) vip_queue: holds only VIP requests (REAL)
+//   2) waiting_queue: normal requests waiting
+//   3) handling_queue: normal or vip requests currently being served
+Queue *vip_queue     = NULL;
+Queue *waiting_queue = NULL;
+Queue *handling_queue= NULL;
+
+// Sync objects
 pthread_mutex_t lock;
-pthread_cond_t cond_vip, cond_worker, cond_new_request;
-int queue_size;
-int handling_vip;  // 0 or 1 depending on whether the VIP thread is currently working.
+pthread_cond_t cond_worker;      // signals a worker that a normal job is ready
+pthread_cond_t cond_vip;         // signals the VIP thread that a VIP job is ready
+pthread_cond_t cond_newRequest;  // signals that space or request count changed
 
-// Function to parse command line arguments
-void getargs(int *port, int *threads_num, int *q_size,
-             char *schedalg, int argc, char *argv[])
+// VIP logic
+int handling_vip = 0;  // 1 => VIP thread is active
+
+// ------------------------------------------------------------------
+// inSystem(): number of "normal" requests in waiting + handling
+// ------------------------------------------------------------------
+static int inSystem()
 {
-    if (argc < 5) { // Ensure enough arguments are passed
-        fprintf(stderr, "Usage: %s <port> <threads_num> <queue_size> <schedalg>\n", argv[0]);
-        exit(1);
-    }
-    *port = atoi(argv[1]); // Convert port number from string to int
-    *threads_num = atoi(argv[2]); // Convert number of threads from string to int
-    *q_size = atoi(argv[3]); // Convert queue size from string to int
-    strcpy(schedalg, argv[4]); // Copy scheduling algorithm string
+    return getSize(waiting_queue) + getSize(handling_queue) + getSize(vip_queue);
+}
 
-    // Basic validation
-    if (*port <= 1024 || *port > 65535 || *threads_num <= 0 || *q_size <= 0) {
-        fprintf(stderr, "Invalid arguments\n");
-        exit(1);
+// ------------------------------------------------------------------
+// isFullOfVIP(): if vip_queue >= g_queueSize => server "full of VIP" => block
+// ------------------------------------------------------------------
+static int isFullOfVIP()
+{
+    return (getSize(vip_queue) >= g_queueSize);
+}
+
+// ------------------------------------------------------------------
+// blockWhileFullNormal(): while inSystem() >= g_queueSize => cond_wait
+// ------------------------------------------------------------------
+static void blockWhileFullNormal()
+{
+    while (inSystem() >= g_queueSize) {
+        pthread_cond_wait(&cond_newRequest, &lock);
     }
 }
 
-// Function to initialize server resources and create threads
-void initializeServer(int threads_num, int q_size, char *schedalg,
-                      pthread_t *worker_threads, pthread_t *vip_thread)
+// ------------------------------------------------------------------
+// blockWhileFullVIP(): while vip_queue.size >= g_queueSize => cond_wait
+// ------------------------------------------------------------------
+static void blockWhileFullVIP()
 {
-    pthread_mutex_init(&lock, NULL); // Initialize mutex for synchronizing threads
-    pthread_cond_init(&cond_vip, NULL); // Initialize condition variable for VIP thread
-    pthread_cond_init(&cond_worker, NULL); // Initialize condition variable for worker threads
-    pthread_cond_init(&cond_new_request, NULL); // Initialize condition variable for new requests
+    while (isFullOfVIP()) {
+        pthread_cond_wait(&cond_newRequest, &lock);
+    }
+}
 
-    // Create queues for VIP, waiting, and handling requests
-    vip_queue = createQueue(q_size);
-    waiting_queue = createQueue(q_size);
-    handling_queue = createQueue(threads_num);
+// ------------------------------------------------------------------
+// dropHeadFromWaiting(): remove oldest from waiting_queue
+//   If waiting queue is empty => do nothing
+// ------------------------------------------------------------------
+static void dropHeadFromWaiting()
+{
+    if (!isEmpty(waiting_queue)) {
+        struct timeval dummy;
+        int oldestFd = dequeue(waiting_queue, &dummy);
+        if (oldestFd >= 0) {
+            Close(oldestFd);
+        }
+    }
+}
 
-    handling_vip = 0; // Initially, no VIP thread is working
-    queue_size = q_size;
+// ------------------------------------------------------------------
+// dropTailFromWaiting(): remove the tail from waiting_queue
+//   If empty => do nothing
+// ------------------------------------------------------------------
+static void dropTailFromWaiting()
+{
+    if (!isEmpty(waiting_queue)) {
+        struct timeval dummy;
+        int tailFd = popTail(waiting_queue, &dummy);
+        if (tailFd >= 0) {
+            Close(tailFd);
+        }
+    }
+}
 
-    // Check if the scheduling algorithm is valid
-    if (strcmp(schedalg, "block") != 0 &&
-        strcmp(schedalg, "dt") != 0 &&
-        strcmp(schedalg, "dh") != 0 &&
-        strcmp(schedalg, "bf") != 0 &&
-        strcmp(schedalg, "random") != 0)
-    {
-//        fprintf(stderr, "Invalid scheduling algorithm: %s\n", schedalg);
-        exit(1);
+// ------------------------------------------------------------------
+// dropRandomHalf(): remove half(ceil) from waiting_queue
+// ------------------------------------------------------------------
+static void dropRandomHalf()
+{
+    int n = getSize(waiting_queue);
+    if (n <= 0) return;
+    int toRemove = (n + 1)/2; 
+    for (int i=0; i<toRemove && !isEmpty(waiting_queue); i++){
+        int idx = rand() % getSize(waiting_queue);
+        int fd = removeByIndex(waiting_queue, idx);
+        if (fd >= 0){
+            Close(fd);
+        }
+    }
+}
+
+// ------------------------------------------------------------------
+// blockFlushLogic(): 
+//   If new request is VIP => block if normal system is full, or if vip_queue is full
+//   If new request is normal => wait system empty => drop new
+// Return 1 => we forcibly closed new normal
+// Return 0 => keep the VIP
+// ------------------------------------------------------------------
+static int blockFlushLogic(int connfd, int isVip)
+{
+    if (isVip) {
+        // block normal if inSystem is full
+        blockWhileFullNormal();
+        // also if vip_queue is full => block
+        blockWhileFullVIP();
+        return 0; 
+    } else {
+        // normal => wait entire system empty
+        while (!isEmpty(waiting_queue) || !isEmpty(handling_queue) || !isEmpty(vip_queue)) {
+            pthread_cond_wait(&cond_newRequest, &lock);
+        }
+        // then drop new normal
+        Close(connfd);
+        return 1; 
+    }
+}
+
+// ------------------------------------------------------------------
+// handleOverloadIfFull: decides how to handle new request if system is "full."
+//   Return 1 => forcibly closed new request
+//   Return 0 => keep new request
+// 
+// The doc says "If waiting queue is empty => block no matter normal or vip."
+// The doc also says "If we are full of VIP => block new VIP."
+// 
+// Specifically for "drop_tail" : 
+//   - normal => drop the new normal immediately
+//   - VIP => drop the tail of waiting_queue (i.e. last normal request) then add VIP. 
+//     If waiting_queue is empty => block
+// 
+// Same logic for the other policies as described in your FAQ
+// ------------------------------------------------------------------
+static int handleOverloadIfFull(int connfd, int isVip)
+{
+    // 1) If isVip => check if vip_queue is full
+    if (isVip && isFullOfVIP()) {
+        // block if full of VIP
+        blockWhileFullVIP();
     }
 
-    // Ensure the number of threads does not exceed the queue size
-    if (threads_num > q_size) {
-        threads_num = q_size;
+    // 2) Now check if the normal system is full => inSystem() >= g_queueSize
+    if (inSystem() < g_queueSize) {
+        // not full => we are good, no drop
+        return 0;
     }
 
-    // Create worker threads
-    for (int i = 0; i < threads_num; i++) {
-        long *arg = malloc(sizeof(long));
-        *arg = i;  // Assign a unique ID for each worker
-        if (pthread_create(&worker_threads[i], NULL, workerThread, arg) != 0) {
-            perror("Failed to create worker thread");
-            exit(1);
+    // If the waiting queue is empty => block
+    if (isEmpty(waiting_queue)) {
+        blockWhileFullNormal();
+        // re-check
+        if (inSystem() < g_queueSize) {
+            return 0;
+        }
+        // if STILL full => if new is VIP => block again, else drop new
+		// TODO: IS this needed? should we really close the connection here in the 'else' clause?
+        if (isVip) {
+            blockWhileFullNormal();
+            return 0;
+        } else {
+            Close(connfd);
+            return 1;
         }
     }
 
-    // Create VIP thread with a unique ID (threads_num)
-    long *vip_arg = malloc(sizeof(long));
-    *vip_arg = threads_num;
-    if (pthread_create(vip_thread, NULL, vipThread, vip_arg) != 0) {
-        perror("Failed to create VIP thread");
-        exit(1);
+    // waiting queue not empty => apply policy
+    if (strcmp(g_schedAlg,"block")==0) {
+        blockWhileFullNormal();
+    }
+    else if (strcmp(g_schedAlg,"dt")==0) {
+        // "drop_tail"
+        //   if new is normal => drop new
+        //   if new is VIP => drop tail from waiting_queue => if empty => block => then add VIP
+        if (isVip) {
+            dropTailFromWaiting(); // if queue empty => does nothing
+			// TODO: is this needed? why?
+            if (isEmpty(waiting_queue) && inSystem() >= g_queueSize) {
+                // if system still full => block
+                blockWhileFullNormal();
+            }
+        } else {
+            // normal => drop new
+            Close(connfd);
+            return 1;
+        }
+    }
+	// TODO: If the waiting queue is empty you should block and so head is well defined and tail can be the last in queue or the request at hand if it is not vip. does this do it?
+    else if (strcmp(g_schedAlg,"dh")==0) {
+        // "drop_head"
+        // remove oldest from waiting => then accept new
+        dropHeadFromWaiting();
+    }
+    else if (strcmp(g_schedAlg,"random")==0) {
+        // drop 50% from waiting => accept new
+        dropRandomHalf();
+    }
+    else if (strcmp(g_schedAlg,"bf")==0) {
+        // "block_flush"
+        // if VIP => block 
+        // if normal => wait system empty => drop new
+        int res = blockFlushLogic(connfd, isVip);
+        //TODO: why is this needed?
+		if (res == 1) {
+            // forcibly closed new normal
+            return 1;
+        }
+    }
+    else {
+        // fallback => block
+        blockWhileFullNormal();
+    }
+
+    // re-check
+    if (inSystem() < g_queueSize) {
+        return 0;
+    }
+    // STILL full => if VIP => block, else drop new
+    if (isVip) {
+        blockWhileFullNormal();
+        return 0;
+    } else {
+        Close(connfd);
+        return 1;
     }
 }
 
-// Worker thread function
+// ------------------------------------------------------------------
+// Worker Thread: picks normal requests if no VIP is active/pending
+//                after finishing => signals cond_newRequest
+// 
+// .skip logic is after we pop from waiting_queue, if skip => popTail again
+// ------------------------------------------------------------------
 void *workerThread(void *arg)
 {
-    long my_id = *(long*)arg; 
+    long my_id= *(long*)arg;
     free(arg);
-    // allocate stats
-    threads_stats t_stats = malloc(sizeof(struct Threads_stats));
-    if (!t_stats) {
-//        fprintf(stderr, "Failed to allocate memory for worker thread_stats\n");
-        pthread_exit(NULL);
-    }
-    t_stats->id = (int)my_id;
-    t_stats->stat_req = 0;
-    t_stats->dynm_req = 0;
-    t_stats->total_req= 0;
 
-    while (1) {
-        // 1) Lock + wait for a normal request if no VIP is working
+    // thread stats
+    threads_stats t_stats= malloc(sizeof(*t_stats));
+    t_stats->id= (int)my_id;
+    t_stats->stat_req=0;
+    t_stats->dynm_req=0;
+    t_stats->total_req=0;
+
+    while(1){
         pthread_mutex_lock(&lock);
-        while (isEmpty(waiting_queue) || !isEmpty(vip_queue) || handling_vip) {
+        while (isEmpty(waiting_queue) || handling_vip || !isEmpty(vip_queue)) {
             pthread_cond_wait(&cond_worker, &lock);
         }
 
-        // 2) Dequeue request A from waiting queue, enqueue to "handling"
-        struct timeval arrival_time = {0, 0};
-        int connfd = dequeue(waiting_queue, &arrival_time);
-        enqueue(handling_queue, connfd, arrival_time);
+        // pop from waiting
+        struct timeval arrival;
+        int connfd = dequeue(waiting_queue, &arrival);
+        // put it in "handling"
+        enqueue(handling_queue, connfd, arrival);
 
         pthread_mutex_unlock(&lock);
 
-        // 3) Now we handle the request outside the lock
-//        printf("Worker Thread %ld processing request\n", my_id);
-        fflush(stdout);
-
-        struct timeval start_handle, dispatch_time;
-        gettimeofday(&start_handle, NULL);
-        timersub(&start_handle, &arrival_time, &dispatch_time);
+        // handle the request
+        struct timeval startH, disp;
+        gettimeofday(&startH,NULL);
+        timersub(&startH,&arrival,&disp);
 
         t_stats->total_req++;
-        // ---- HERE: requestHandle now returns "1" if it was .skip
-        int isSkip = requestHandle(connfd, arrival_time, dispatch_time, t_stats);
-
-        // Close A's connection
+        int skipFlag = requestHandle(connfd, arrival, disp, t_stats);
         Close(connfd);
 
-        // 4) Re-lock, remove the fd from handling queue
         pthread_mutex_lock(&lock);
         removeByFd(handling_queue, connfd);
-        // Wake up main thread or other workers
-        pthread_cond_signal(&cond_new_request);
+
+        pthread_cond_signal(&cond_newRequest);
+        pthread_cond_broadcast(&cond_worker);
         pthread_mutex_unlock(&lock);
 
-        // ////// SKIP LOGIC //////
-        // If A had suffix ".skip", we must do steps: popTail -> handle B
-        if (isSkip) {
-            // Step 2) Pop the last request in waiting queue
+        // skip logic
+        if(skipFlag){
             pthread_mutex_lock(&lock);
-            struct timeval skipArr = {0,0};
-            int skipFd = popTail(waiting_queue, &skipArr); 
-            if (skipFd != -1) {
-                // keep B “in the system” so totalRequestsInSystem counts it
-                enqueue(handling_queue, skipFd, skipArr);
+            struct timeval skipT;
+            int skipFd= popTail(waiting_queue, &skipT);
+            if(skipFd!=-1){
+                enqueue(handling_queue, skipFd, skipT);
             }
             pthread_mutex_unlock(&lock);
 
-            // Step 3) We already “handled A” above
-            // Step 4) Now we handle B, if skipFd != -1
-            if (skipFd != -1) {
-                printf("Worker Thread %ld processing *skipped* request\n", my_id);
-                fflush(stdout);
-
-                struct timeval start_handle2, dispatch_time2;
-                gettimeofday(&start_handle2, NULL);
-                timersub(&start_handle2, &skipArr, &dispatch_time2);
-
+            if(skipFd!=-1){
+                struct timeval st2, disp2;
+                gettimeofday(&st2,NULL);
+                timersub(&st2,&skipT,&disp2);
+				// TODO: do you even need total_req--? what about when req A finishes (with suffix .skip) and B finishes (queue tail)?
                 t_stats->total_req++;
-                requestHandle(skipFd, skipArr, dispatch_time2, t_stats);
+                requestHandle(skipFd, skipT, disp2, t_stats);
                 Close(skipFd);
 
-                // remove skipFd from handling_queue
                 pthread_mutex_lock(&lock);
                 removeByFd(handling_queue, skipFd);
-                // Step 5) “Block for VIP if needed” is effectively 
-                //         built into our normal logic. However, we 
-                //         do signal that capacity is freed:
-                pthread_cond_signal(&cond_new_request);
+                pthread_cond_signal(&cond_newRequest);
+                pthread_cond_broadcast(&cond_worker);
                 pthread_mutex_unlock(&lock);
             }
         }
-        // ////// END SKIP LOGIC //////
     }
-
-    free(t_stats);
     return NULL;
 }
 
-// VIP thread function
+// ------------------------------------------------------------------
+// VIP Thread: picks from vip_queue, sets handling_vip=1 => blocks worker
+// ------------------------------------------------------------------
 void *vipThread(void *arg)
 {
-    long my_id = *(long*)arg; // Get VIP thread ID
-    free(arg); // Free the memory allocated for the thread ID
-    threads_stats t_stats = malloc(sizeof(struct Threads_stats)); // Allocate memory for thread statistics
-    if (!t_stats) {
-//        fprintf(stderr, "Failed to allocate memory for VIP thread_stats\n");
-        pthread_exit(NULL);
-    }
-    t_stats->id = (int)my_id;  // Set the VIP thread's unique ID
-    t_stats->stat_req = 0; // Initialize static request count
-    t_stats->dynm_req = 0; // Initialize dynamic request count
-    t_stats->total_req= 0; // Initialize total request count
+    long my_id= *(long*)arg;
+    free(arg);
 
-    while (1) { // Infinite loop to keep the VIP thread running
-        pthread_mutex_lock(&lock); // Lock the mutex to access shared resources
-        // Wait until there's at least one VIP request in the queue
-        while (isEmpty(vip_queue)) {
-            pthread_cond_wait(&cond_vip, &lock); // Wait for a signal to proceed
+    threads_stats t_stats= malloc(sizeof(*t_stats));
+    t_stats->id= (int)my_id;
+    t_stats->stat_req=0;
+    t_stats->dynm_req=0;
+    t_stats->total_req=0;
+
+    while(1){
+        pthread_mutex_lock(&lock);
+        while(isEmpty(vip_queue)){
+            pthread_cond_wait(&cond_vip, &lock);
         }
+        handling_vip=1;
 
-        handling_vip = 1; // Mark that the VIP thread is handling a request
+        struct timeval arrival;
+        int connfd= dequeue(vip_queue,&arrival);
 
-        struct timeval arrival_time = {0, 0};
-        int connfd = dequeue(vip_queue, &arrival_time); // Get a VIP request from the queue
-        pthread_mutex_unlock(&lock); // Unlock the mutex after modifying the queues
-//        printf("VIP Thread (ID=%ld) processing request\n", my_id); // Log the VIP thread's processing
-        fflush(stdout);
+        pthread_mutex_unlock(&lock);
 
-        // Handle the VIP request and measure processing time
-        struct timeval start_handle, dispatch_time;
-        gettimeofday(&start_handle, NULL); // Get the current time
-        timersub(&start_handle, &arrival_time, &dispatch_time); // Calculate the dispatch time
+        // handle
+        struct timeval st, disp;
+        gettimeofday(&st,NULL);
+        timersub(&st,&arrival,&disp);
 
-        t_stats->total_req++; // Increment total request count
-        requestHandle(connfd, arrival_time, dispatch_time, t_stats); // Handle the VIP request
+        t_stats->total_req++;
+        requestHandle(connfd, arrival, disp, t_stats);
+        Close(connfd);
 
-        Close(connfd); // Close the connection after handling
-
-        pthread_mutex_lock(&lock); // Lock the mutex again to update shared resources
-        handling_vip = 0; // Mark that the VIP thread is done handling a request
-
-        // If no more VIP requests, allow worker threads to proceed
-        if (isEmpty(vip_queue)) {
-            pthread_cond_broadcast(&cond_worker); // Signal worker threads to continue
+        pthread_mutex_lock(&lock);
+        handling_vip=0;
+        if(isEmpty(vip_queue)){
+            pthread_cond_broadcast(&cond_worker);
         }
-
-        // Freed capacity for new requests
-        pthread_cond_signal(&cond_new_request); // Signal that capacity is available for new requests
+        pthread_cond_signal(&cond_newRequest);
         pthread_mutex_unlock(&lock);
     }
-    free(t_stats); // Free memory allocated for thread stats
     return NULL;
 }
 
-// Function to get the total number of requests in the system
-int totalRequestsInSystem()
+// ------------------------------------------------------------------
+// getargs
+// ------------------------------------------------------------------
+void getargs(int *port, int *threads, int *queue_size, 
+             char *schedalg, int argc, char *argv[])
 {
-    return getSize(vip_queue) + getSize(waiting_queue) + getSize(handling_queue); // Sum the sizes of the queues
-}
-
-// function that drops approximately half of the requests in 'waiting_queue' randomly.
-void dropRandomHalf(Queue *waiting_queue)
-{
-    // Get the current number of waiting requests.
-    int n = getSize(waiting_queue);
-    if (n <= 0) {
-        return; 
+    if(argc<5){
+        fprintf(stderr,"Usage: %s <port> <threads> <queue_size> <policy>\n", argv[0]);
+        exit(1);
     }
+    *port= atoi(argv[1]);
+    *threads= atoi(argv[2]);
+    *queue_size= atoi(argv[3]);
+    strcpy(schedalg, argv[4]);
 
-    // Decide how many requests to remove:
-    int toRemove = (n + 1) / 2;  // integer division
-    int count = 0;
-
-    // In a loop, remove exactly 'toRemove' requests, if possible.
-    while (count < toRemove && !isEmpty(waiting_queue))
-    {
-        // random index in the current range of the queue
-        int removeIndex = rand() % getSize(waiting_queue);
-
-        // remove that item
-        int fd = removeByIndex(waiting_queue, removeIndex);
-        if (fd != -1) {
-            Close(fd); // close the connection
-        }
-        count++;
+    if(*port<=1024||*port>65535||*threads<=0||*queue_size<=0){
+        fprintf(stderr,"invalid arguments\n");
+        exit(1);
     }
 }
 
-// Main function where the server is set up and listens for incoming connections
+// ------------------------------------------------------------------
+// main
+// ------------------------------------------------------------------
 int main(int argc, char *argv[])
 {
-    int listenfd, connfd, port, clientlen, threads_num;
-    struct sockaddr_in clientaddr;
-    char schedalg[16];
+    srand((unsigned int)time(NULL));
+    int port;
+    getargs(&port, &g_numWorkers, &g_queueSize, g_schedAlg, argc, argv);
 
-    srand((unsigned int) time(NULL));
+    // init sync
+    pthread_mutex_init(&lock,NULL);
+    pthread_cond_init(&cond_worker,NULL);
+    pthread_cond_init(&cond_vip,NULL);
+    pthread_cond_init(&cond_newRequest,NULL);
 
-    // 1) Parse arguments
-    getargs(&port, &threads_num, &queue_size, schedalg, argc, argv); // Parse command line arguments
+    // create queues
+    vip_queue= createQueue(g_queueSize);
+    waiting_queue= createQueue(g_queueSize);
+    handling_queue= createQueue(g_numWorkers);
 
-    // 2) Create threads & initialize server
-    pthread_t *worker_threads = malloc(sizeof(pthread_t) * threads_num); // Allocate memory for worker threads
-    if (!worker_threads) {
-//        fprintf(stderr, "Failed to allocate memory for worker threads\n");
-        exit(1);
-    }
-    pthread_t vip_thr; // Declare the VIP thread
-    initializeServer(threads_num, queue_size, schedalg, worker_threads, &vip_thr); // Initialize server and threads
-
-    // 3) Open listening socket
-    listenfd = Open_listenfd(port); // Open a listening socket on the specified port
-    if (listenfd < 0) {
-//        fprintf(stderr, "Failed to open listening socket on port %d\n", port);
-        exit(1);
+    // create normal worker threads
+    pthread_t *workers= malloc(sizeof(pthread_t)* g_numWorkers);
+    for(int i=0; i<g_numWorkers;i++){
+        long *arg= malloc(sizeof(long));
+        *arg= i;
+        pthread_create(&workers[i],NULL, workerThread,arg);
     }
 
-    // 4) Main loop to accept connections
-    while (1) { // Infinite loop to accept incoming connections
-        clientlen = sizeof(clientaddr);
-        connfd = Accept(listenfd, (SA *)&clientaddr, (socklen_t *)&clientlen); // Accept a new connection
-        if (connfd < 0) {
+    // create VIP thread => ID = g_numWorkers
+    pthread_t vip_thr;
+    long *vipArg= malloc(sizeof(long));
+    *vipArg= g_numWorkers;
+    pthread_create(&vip_thr,NULL,vipThread,vipArg);
+
+    // open listen
+    int listenfd= Open_listenfd(port);
+    if(listenfd<0) {
+        exit(1);
+    }
+
+    while(1){
+        struct sockaddr_in clientaddr;
+        socklen_t clientlen= sizeof(clientaddr);
+        int connfd= Accept(listenfd,(SA*)&clientaddr,&clientlen);
+        if(connfd<0){
             continue;
         }
-        // Mark arrival time
-        struct timeval arrival_time;
-        gettimeofday(&arrival_time, NULL); // Get the arrival time of the request
 
-        pthread_mutex_lock(&lock); // Lock the mutex to modify shared resources
+        // arrival
+        struct timeval arrival;
+        gettimeofday(&arrival,NULL);
 
-        // ------------------
-        //  Overload handling
-        // -------------------
+        pthread_mutex_lock(&lock);
 
-        if (totalRequestsInSystem() >= queue_size) {
-            // if the server is full of VIP requests, blocking should be applied
-            // Check if VIP queue alone is full
-            if (getSize(vip_queue) == queue_size) {
-                //
-                // BLOCK if only VIP requests are filling up the server
-                //
-                while (totalRequestsInSystem() >= queue_size) {
-                    pthread_cond_wait(&cond_new_request, &lock);
-                }
-            }
-            else {
-                //
-                // Otherwise, apply the policy specified in schedalg
-                //
-                if (strcmp(schedalg, "block") == 0) {
-                    // -------------------------
-                    // 1) BLOCK 
-                    // -------------------------
-                    while (totalRequestsInSystem() >= queue_size) {
-                        pthread_cond_wait(&cond_new_request, &lock);
-                    }
+        // "REAL" => 1 => VIP, "GET" => 0 => normal
+        int isVip= getRequestMetaData(connfd);
 
-                } 
-                else if (strcmp(schedalg, "dt") == 0) {
-                    // if(getSize(vip_queue) == queue_size || getSize(waiting_queue) == 0) {
-                    //       while (totalRequestsInSystem() >= queue_size) {
-                    //         pthread_cond_wait(&cond_new_request, &lock);
-                    //     }
-                    // }
-    
-                    int isVip = getRequestMetaData(connfd); // returns 1 if "REAL", else 0
-
-                    if (!isVip) {
-                        // (1) If new request is regular ⇒ drop *this* new request
-                        Close(connfd);
-                        pthread_mutex_unlock(&lock);
-                        continue; 
-                    } 
-                    else {
-                        // (2) If new request is VIP ⇒ drop a tail from the regular waiting queue
-                        if (!isEmpty(waiting_queue)) {
-                            struct timeval dummy_time;
-                            int old_fd = popTail(waiting_queue, &dummy_time);
-                            if (old_fd != -1) {
-                                Close(old_fd);  
-                            }
-                        }
-                        // Then enqueue the new VIP request
-                        enqueue(vip_queue, connfd, arrival_time);
-                        if (getSize(vip_queue) == 1) {
-                            pthread_cond_signal(&cond_vip);  
-                        }
-                        pthread_mutex_unlock(&lock);
-                        continue; 
-                    }
-                }
-                else if (strcmp(schedalg, "dh") == 0) {
-                    // -------------------------
-                    // 3) drop_head
-                    // -------------------------
-                    // Drop the oldest (waiting) request.
-                    // If waiting_queue is empty, we just accept the new one
-                    // if(getSize(vip_queue) == queue_size || getSize(waiting_queue) == 0) {
-                    //       while (totalRequestsInSystem() >= queue_size) {
-                    //         pthread_cond_wait(&cond_new_request, &lock);
-                    //     }
-                    // }
-                    if (!isEmpty(waiting_queue)) {
-                        struct timeval dummy_time;
-                        int old_fd = dequeue(waiting_queue, &dummy_time);
-                        Close(old_fd);
-                    }
-                }
-                else if (strcmp(schedalg, "random") == 0) {
-                    // -------------------------
-                    // 4) drop_random (Bonus)
-                    // -------------------------
-                    // Drop 50% of the waiting requests randomly.
-                    // Example logic below:
-                    dropRandomHalf(waiting_queue); 
-                }
-                else if (strcmp(schedalg, "bf") == 0) {
-                    // -------------------------
-                    // 5) block_flush (Bonus)
-                    // -------------------------
-                    // According to instructions: block until 
-                    //  (the queue is empty) AND (no threads are handling a request)
-                    // Then drop the new request anyway.
-                    while (!isEmpty(waiting_queue) || !isEmpty(handling_queue) || !isEmpty(vip_queue)) {
-                        pthread_cond_wait(&cond_new_request, &lock);
-                    }
-                    // Now everything is empty - drop new request
-                    Close(connfd);
-                    pthread_mutex_unlock(&lock);
-                    continue;  
-                }
-                // else {
-                //     // Unknown scheduling policy: just block or handle error
-                //     while (totalRequestsInSystem() >= queue_size) {
-                //         pthread_cond_wait(&cond_new_request, &lock);
-                //     }
-                // }
-            }
+        // If server is "full of VIP" => block new VIP
+		// TODO: How does it relate to "VIP Must wait if queue is empty"?
+        if(isVip && isFullOfVIP()){
+            blockWhileFullVIP();
         }
 
-        // ---------------------------------------------------
-        // After possibly applying a policy, check again if we have capacity
-        // If still no capacity, we must drop this new request
-        // (especially relevant for 'dh' or 'random' if queue is STILL full)
-        // ---------------------------------------------------
-        if (totalRequestsInSystem() >= queue_size) {
-            // If still full, drop the new one
-            int isVip = getRequestMetaData(connfd); 
-            if (isVip) {
-                // block
-                while (totalRequestsInSystem() >= queue_size) {
-                    pthread_cond_wait(&cond_new_request, &lock);
-                }
-            }
-            else {
-                Close(connfd);
-                pthread_mutex_unlock(&lock);
-                continue;
-            }
+        // handle overload if normal system is full
+        int dropped= handleOverloadIfFull(connfd,isVip);
+		// TODO: why is this needed?
+        if(dropped){
+            pthread_mutex_unlock(&lock);
+            continue;
         }
 
-        // ---------------------------------------------------
-        // Enqueue the request: VIP vs Normal
-        // ---------------------------------------------------
-        if (getRequestMetaData(connfd)) {
-            // VIP request
-            enqueue(vip_queue, connfd, arrival_time);
-            if (getSize(vip_queue) == 1) {
+        // Not dropped => accept request
+        if(isVip){
+            enqueue(vip_queue, connfd, arrival);
+			// TODO: why this?
+            if(getSize(vip_queue)==1){
                 pthread_cond_signal(&cond_vip);
             }
         } else {
-            // Normal request
-            enqueue(waiting_queue, connfd, arrival_time);
-            // If VIP is not busy, signal a worker
-            if (isEmpty(vip_queue) && handling_vip == 0) {
+            enqueue(waiting_queue, connfd, arrival);
+            // if no vip => signal worker
+			// TODO: why this check?
+            if(!handling_vip && isEmpty(vip_queue)){
                 pthread_cond_broadcast(&cond_worker);
             }
         }
 
         pthread_mutex_unlock(&lock);
     }
-
-    free(worker_threads);
     return 0;
 }

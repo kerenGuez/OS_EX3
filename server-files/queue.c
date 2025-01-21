@@ -1,18 +1,5 @@
 #include "queue.h"
 
-// static Node* createNode(int fd, struct timeval arrival)
-// {
-//     Node* node = (Node*) malloc(sizeof(*node));
-//     if (!node) {
-//         return NULL; // allocation failed
-//     }
-//     node->fd = fd;
-//     node->arrival = arrival;
-//     node->prev = NULL;
-//     node->next = NULL;
-//     return node;
-// }
-
 Queue *createQueue(int maxCapacity) {
     Queue *q = (Queue *)malloc(sizeof(Queue));
     q->head = q->tail = NULL;
