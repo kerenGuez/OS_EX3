@@ -379,16 +379,14 @@ int main(int argc, char *argv[])
                     // -------------------------
                     // Drop the oldest (waiting) request.
                     // If waiting_queue is empty, we just accept the new one
-                    // if(getSize(vip_queue) == queue_size || getSize(waiting_queue) == 0) {
-                    //       while (totalRequestsInSystem() >= queue_size) {
-                    //         pthread_cond_wait(&cond_new_request, &lock);
-                    //     }
-                    // }
-                    if (!isEmpty(waiting_queue)) {
-                        struct timeval dummy_time;
-                        int old_fd = dequeue(waiting_queue, &dummy_time);
-                        Close(old_fd);
+                    if(getSize(vip_queue) == queue_size || isEmpty(waiting_queue)) {
+                        while (totalRequestsInSystem() >= queue_size) {
+                            pthread_cond_wait(&cond_new_request, &lock);
+                        }
                     }
+                    struct timeval dummy_time;
+                    int old_fd = dequeue(waiting_queue, &dummy_time);
+                    Close(old_fd);
                 }
                 else if (strcmp(schedalg, "random") == 0) {
                     // -------------------------
