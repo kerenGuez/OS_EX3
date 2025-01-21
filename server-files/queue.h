@@ -4,7 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/time.h>
-
+#include <pthread.h>
 
 typedef struct Node {
     int fd;
@@ -15,10 +15,13 @@ typedef struct Node {
 
 
 typedef struct Queue {
-    Node* head;
-    Node* tail;
+    Node *head;
+    Node *tail;
     int currSize;
     int maxSize;
+    pthread_mutex_t lock;
+    pthread_cond_t not_empty;
+    pthread_cond_t not_full;
 } Queue;
 
 

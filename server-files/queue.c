@@ -1,146 +1,135 @@
 #include "queue.h"
 
-static Node* createNode(int fd, struct timeval arrival)
-{
-    Node* node = (Node*) malloc(sizeof(*node));
-    if (!node) {
-        return NULL; // allocation failed
-    }
-    node->fd = fd;
-    node->arrival = arrival;
-    node->prev = NULL;
-    node->next = NULL;
-    return node;
+// static Node* createNode(int fd, struct timeval arrival)
+// {
+//     Node* node = (Node*) malloc(sizeof(*node));
+//     if (!node) {
+//         return NULL; // allocation failed
+//     }
+//     node->fd = fd;
+//     node->arrival = arrival;
+//     node->prev = NULL;
+//     node->next = NULL;
+//     return node;
+// }
+
+Queue *createQueue(int maxCapacity) {
+    Queue *q = (Queue *)malloc(sizeof(Queue));
+    q->head = q->tail = NULL;
+    q->currSize = 0;
+    q->maxSize = maxCapacity;
+    pthread_mutex_init(&q->lock, NULL);
+    pthread_cond_init(&q->not_empty, NULL);
+    pthread_cond_init(&q->not_full, NULL);
+    return q;
 }
 
-Queue* createQueue(int maxCapacity)
-{
-    Queue* queue = (Queue*) malloc(sizeof(*queue));
-    if (!queue) {
-        return NULL; // allocation failed
+void destroyQueue(Queue *q) {
+    while (q->head != NULL) {
+        Node *temp = q->head;
+        q->head = q->head->next;
+        free(temp);
     }
-    queue->head = NULL;
-    queue->tail = NULL;
-    queue->currSize = 0;
-    queue->maxSize = maxCapacity;
-    return queue;
-}
-
-void destroyQueue(Queue* q)
-{
-    if (!q) {
-        return;
-    }
-    Node* curr = q->head;
-    while (curr) {
-        Node* temp = curr->next;
-        free(curr);
-        curr = temp;
-    }
+    pthread_mutex_destroy(&q->lock);
+    pthread_cond_destroy(&q->not_empty);
+    pthread_cond_destroy(&q->not_full);
     free(q);
 }
 
-void enqueue(Queue* q, int fd, struct timeval arrival)
-{
-    if (!q) {
-        return;
-    }
-    if (q->currSize >= q->maxSize) {
-        return;
+void enqueue(Queue *q, int fd, struct timeval arrival) {
+    pthread_mutex_lock(&q->lock);
+    while (q->currSize >= q->maxSize) {
+        pthread_cond_wait(&q->not_full, &q->lock);
     }
 
-    Node* newNode = createNode(fd, arrival);
-    if (!newNode) {
-        return;
-    }
+    Node *newNode = (Node *)malloc(sizeof(Node));
+    newNode->fd = fd;
+    newNode->arrival = arrival;
+    newNode->prev = NULL;
+    newNode->next = NULL;
 
-    if (q->currSize == 0) {
-        q->head = newNode;
-        q->tail = newNode;
-    }
-    else {
-        newNode->prev = q->tail;
+    if (q->tail == NULL) {
+        q->head = q->tail = newNode;
+    } else {
         q->tail->next = newNode;
+        newNode->prev = q->tail;
         q->tail = newNode;
     }
-
     q->currSize++;
+    pthread_cond_signal(&q->not_empty);
+    pthread_mutex_unlock(&q->lock);
 }
 
-int dequeue(Queue* q, struct timeval* outArrival)
-{
-    if (!q || q->currSize == 0) {
-        return -1;
+int dequeue(Queue *q, struct timeval *outArrival) {
+    pthread_mutex_lock(&q->lock);
+    while (q->currSize == 0) {
+        pthread_cond_wait(&q->not_empty, &q->lock);
     }
 
-    Node* front = q->head;
-    int fd = front->fd;
+    Node *temp = q->head;
+    int fd = temp->fd;
+    *outArrival = temp->arrival;
 
-    if (outArrival) {
-        *outArrival = front->arrival;
-    }
-
-    if (q->head == q->tail) {
-        q->head = NULL;
+    q->head = q->head->next;
+    if (q->head == NULL) {
         q->tail = NULL;
     } else {
-        q->head = front->next;
         q->head->prev = NULL;
     }
 
-    free(front);
+    free(temp);
     q->currSize--;
+    pthread_cond_signal(&q->not_full);
+    pthread_mutex_unlock(&q->lock);
+
     return fd;
 }
 
-int popTail(Queue* q, struct timeval* outArrival)
-{
-    if (!q || q->currSize == 0) {
+int popTail(Queue *q, struct timeval *outArrival) {
+    pthread_mutex_lock(&q->lock);
+    if (q->currSize == 0) {
+        pthread_mutex_unlock(&q->lock);
         return -1;
     }
 
-    Node* last = q->tail;
-    int fd = last->fd;
+    Node *temp = q->tail;
+    int fd = temp->fd;
+    *outArrival = temp->arrival;
 
-    if (outArrival) {
-        *outArrival = last->arrival;
-    }
-
-    if (q->head == q->tail) {
+    q->tail = q->tail->prev;
+    if (q->tail == NULL) {
         q->head = NULL;
-        q->tail = NULL;
     } else {
-        q->tail = last->prev;
         q->tail->next = NULL;
     }
 
-    free(last);
+    free(temp);
     q->currSize--;
+    pthread_cond_signal(&q->not_full);
+    pthread_mutex_unlock(&q->lock);
+
     return fd;
 }
 
-int isFull(Queue* q)
-{
-    if (!q) {
-        return 0;
-    }
-    return (q->currSize >= q->maxSize);
+int isFull(Queue *q) {
+    pthread_mutex_lock(&q->lock);
+    int result = (q->currSize >= q->maxSize);
+    pthread_mutex_unlock(&q->lock);
+    return result;
 }
 
-int isEmpty(Queue* q)
-{
-    if (!q) {
-        return 1;
-    }
-    return (q->currSize == 0);
+int isEmpty(Queue *q) {
+    pthread_mutex_lock(&q->lock);
+    int result = (q->currSize == 0);
+    pthread_mutex_unlock(&q->lock);
+    return result;
 }
 
-int getSize(Queue* q)
-{
-    if (!q) {
-        return -1;
-    }
-    return q->currSize;
+int getSize(Queue *q) {
+    pthread_mutex_lock(&q->lock);
+    int size = q->currSize;
+    pthread_mutex_unlock(&q->lock);
+    return size;
 }
 
 void expandQueue(Queue* q)
