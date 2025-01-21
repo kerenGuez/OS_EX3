@@ -291,7 +291,6 @@ int main(int argc, char *argv[])
     // 2) Create threads & initialize server
     pthread_t *worker_threads = malloc(sizeof(pthread_t) * threads_num); // Allocate memory for worker threads
     if (!worker_threads) {
-//        fprintf(stderr, "Failed to allocate memory for worker threads\n");
         exit(1);
     }
     pthread_t vip_thr; // Declare the VIP thread
@@ -300,7 +299,6 @@ int main(int argc, char *argv[])
     // 3) Open listening socket
     listenfd = Open_listenfd(port); // Open a listening socket on the specified port
     if (listenfd < 0) {
-//        fprintf(stderr, "Failed to open listening socket on port %d\n", port);
         exit(1);
     }
 
@@ -320,14 +318,12 @@ int main(int argc, char *argv[])
         // ------------------
         //  Overload handling
         // -------------------
-
+        // Handle overload if there are not enough buffers, i.e queue is full
         if (totalRequestsInSystem() >= queue_size) {
             // if the server is full of VIP requests, blocking should be applied
             // Check if VIP queue alone is full
             if (getSize(vip_queue) == queue_size) {
-                //
                 // BLOCK if only VIP requests are filling up the server
-                //
                 while (totalRequestsInSystem() >= queue_size) {
                     pthread_cond_wait(&cond_new_request, &lock);
                 }
@@ -336,7 +332,12 @@ int main(int argc, char *argv[])
                 //
                 // Otherwise, apply the policy specified in schedalg
                 //
-                if (strcmp(schedalg, "block") == 0) {
+                if (isEmpty(waiting_queue)) {
+                    while (totalRequestsInSystem() >= queue_size) {
+                        pthread_cond_wait(&cond_new_request, &lock);
+                    }
+                }
+                else if (strcmp(schedalg, "block") == 0) {
                     // -------------------------
                     // 1) BLOCK 
                     // -------------------------
